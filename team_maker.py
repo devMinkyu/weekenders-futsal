@@ -1174,8 +1174,11 @@ def build_rotation(players, fixed_same=None, fixed_diff=None, seven_v_seven=Fals
                 continue
 
             if n % 2 == 1:
-                avg = sum(get_score(p) for p in a) * team_size / size
-                diff = abs(avg - sum(get_score(p) for p in b))
+                # 두 팀 모두 출전 인원(team_size) 기준으로 환산해 비교한다.
+                # 15명(8:7)처럼 작은 팀에도 벤치가 있으면 한쪽만 환산할 때 블랙이 늘 강해진다.
+                avg_a = sum(get_score(p) for p in a) * team_size / len(a)
+                avg_b = sum(get_score(p) for p in b) * team_size / len(b)
+                diff = abs(avg_a - avg_b)
             else:
                 diff = abs(sum(get_score(p) for p in a) - sum(get_score(p) for p in b))
             if diff < best_diff:
