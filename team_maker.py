@@ -80,9 +80,66 @@ def get_grade(name):
     return "D"
 
 
+# ── 봇이 경기마다 넣어 주는 값 (터미널에서 실행하면 비어 있음) ──
+SCORE_OVERRIDE = {}   # {선수: 점수} 이번 경기에만 쓰는 점수 (등급 파일은 그대로)
+FORCED_REST = {}      # {선수: {경기 번호(1부터), ...}} 반드시 쉬는 경기. 남은 휴식은 평소처럼 자동 배정
+REST_WARNINGS = []    # 적용하지 못한 휴식 지정 안내 (봇이 카톡방에 알린다)
+
+
 def get_score(name):
-    """세부 능력치 등급을 합산한 점수 (grades.player_score)."""
+    """세부 능력치 등급을 합산한 점수 (grades.player_score). 이번 경기 점수를 정했으면 그 점수."""
+    if name in SCORE_OVERRIDE:
+        return SCORE_OVERRIDE[name]
     return player_score(name)
+
+
+def _rest_warn(text):
+    if text not in REST_WARNINGS:
+        REST_WARNINGS.append(text)
+
+
+def forced_rest_for(team, caps):
+    """이 팀 선수들의 휴식 지정 {선수: {경기 index(0부터)}}.
+    caps[g]: g경기에 이 팀이 쉴 수 있는 인원. 자리가 모자라면 그 지정은 빼고 REST_WARNINGS 에 남긴다."""
+    num_games = len(caps)
+    forced = {}
+    used = [0] * num_games
+    for p in team:
+        for no in sorted(FORCED_REST.get(p, ())):
+            g = no - 1
+            if not 0 <= g < num_games:
+                _rest_warn(f"{p} {no}경기 휴식: {num_games}경기까지만 있어요")
+            elif used[g] >= caps[g]:
+                why = "그 경기는 쉬는 사람이 없어요" if caps[g] == 0 else "그 경기에 쉴 수 있는 자리가 다 찼어요"
+                _rest_warn(f"{p} {no}경기 휴식: {why}")
+            else:
+                forced.setdefault(p, set()).add(g)
+                used[g] += 1
+    return forced
+
+
+def apply_forced_quota(quota, forced):
+    """휴식 지정 횟수만큼 그 선수의 휴식 횟수를 늘리고, 늘어난 만큼 다른 선수의 휴식을 줄인다
+    (전체 휴식 자리 수는 그대로). 줄일 때는 많이 쉬는 사람 → 점수 높은 사람부터."""
+    quota = dict(quota)
+    extra = 0
+    for p, games in forced.items():
+        if len(games) > quota[p]:
+            extra += len(games) - quota[p]
+            quota[p] = len(games)
+    while extra > 0:
+        cands = [p for p in quota if quota[p] > len(forced.get(p, ()))]
+        if not cands:
+            break
+        p = max(cands, key=lambda x: (quota[x] - len(forced.get(x, ())), get_score(x)))
+        quota[p] -= 1
+        extra -= 1
+    return quota
+
+
+def future_forced(forced, p, g):
+    """g경기 이후(g 제외)에 남은 p의 휴식 지정 수"""
+    return sum(1 for x in forced.get(p, ()) if x > g)
 
 
 def team_score(team):
@@ -753,12 +810,22 @@ def make_fixed_team_rotation(team, num_games, bench_per_team):
     for i in sorted_by_score[:extra_cnt]:
         bench_quota[i] += 1
 
+    # ── 휴식 지정: 지정한 경기는 반드시 쉬고, 휴식 횟수를 그만큼 맞춘다 ──
+    forced_by_name = forced_rest_for(team, [bench_per_team] * num_games)
+    forced = {team.index(p): gs for p, gs in forced_by_name.items()}
+    q = apply_forced_quota({i: bench_quota[i] for i in range(n)}, forced)
+    bench_quota = [q[i] for i in range(n)]
+
     # ── 미리 계획: quota>=2인 선수의 벤치 경기를 최대 간격으로 배정 ──
     # bench_plan[g] = set of player_idx
     bench_plan = [set() for _ in range(num_games)]
     occupied   = [0] * num_games  # 경기별 현재 배정된 벤치 인원
+    for i, gs in forced.items():
+        for g in gs:
+            bench_plan[g].add(i)
+            occupied[g] += 1
 
-    double_players = [i for i in range(n) if bench_quota[i] >= 2]
+    double_players = [i for i in range(n) if bench_quota[i] >= 2 and i not in forced]
     # quota=2이면 num_games // 2 간격으로 배정 → 앞 절반, 뒤 절반
     for i in double_players:
         q = bench_quota[i]
@@ -804,15 +871,17 @@ def make_fixed_team_rotation(team, num_games, bench_per_team):
     for g in range(num_games):
         remaining = num_games - g
 
-        # pre-plan에서 이 경기 배정된 선수 (must로 처리)
-        pre = list(bench_plan[g])
+        # pre-plan에서 이 경기 배정된 선수 (must로 처리). 휴식 지정이 맨 앞 (자리가 모자라도 빠지지 않게)
+        pre = sorted(bench_plan[g], key=lambda i: g not in forced.get(i, ()))
 
+        # 뒤에 남은 휴식 지정만큼은 자동 휴식에서 아껴 둔다
         eligible = [i for i in range(n)
-                    if bench_count[i] < bench_quota[i] and i not in pre]
+                    if bench_count[i] + future_forced(forced, i, g) < bench_quota[i] and i not in pre]
 
         # must: 남은 경기에서 쿼터 못 채울 선수
         must_extra = [i for i in eligible
-                      if (bench_quota[i] - bench_count[i]) >= remaining]
+                      if (bench_quota[i] - bench_count[i] - future_forced(forced, i, g))
+                      >= remaining - future_forced(forced, i, g)]
 
         must = pre + [i for i in must_extra if i not in pre]
         free_slots = bench_per_team - len(must)
@@ -841,6 +910,10 @@ def make_fixed_team_rotation(team, num_games, bench_per_team):
 
         if best_combo is None:
             best_combo = (must + free_pool)[:bench_per_team]
+        if len(best_combo) < bench_per_team:  # 휴식 지정으로 쿼터가 먼저 다 쓰였으면 덜 쉰 사람을 더 쉬게 한다
+            rest = [i for i in range(n) if i not in best_combo and future_forced(forced, i, g) == 0]
+            rest.sort(key=lambda i: (bench_count[i], 1 if last_bench_game[i] == g - 1 else 0, get_score(team[i])))
+            best_combo = list(best_combo) + rest[:bench_per_team - len(best_combo)]
 
         for i in best_combo:
             bench_count[i] += 1
@@ -884,6 +957,7 @@ def build_external_rotation(players):
 
     if n <= TEAM_SIZE:
         # 출전 인원과 같거나 적으면 벤치 없이 전원 출전
+        forced_rest_for(players, [0] * NUM_GAMES)  # 쉴 자리가 없으니 휴식 지정은 안내만 남긴다
         rot = [(list(players), [], sum(get_score(p) for p in players))] * NUM_GAMES
         return {'mode': 'external', 'n': n, 'ideal': ideal, 'players': players, 'rotation': rot}
 
@@ -897,6 +971,8 @@ def build_external_rotation(players):
     bench_quota = {p: base_bench for p in players}
     for p in sorted_by_score[:extra]:
         bench_quota[p] += 1
+    forced = forced_rest_for(players, [bench_per_game] * NUM_GAMES)  # 휴식 지정
+    bench_quota = apply_forced_quota(bench_quota, forced)
 
     # ── 벤치 스케줄 미리 계획: 각 선수별 벤치 경기를 최대 간격으로 배분 ──
     # quota=2이면 4경기 간격(1,5 or 2,6 등), quota=1이면 아무 경기
@@ -921,6 +997,9 @@ def build_external_rotation(players):
     player_bench_games = {}
     for idx, p in enumerate(sorted_players):
         q = bench_quota[p]
+        if p in forced:  # 휴식 지정한 선수는 지정 경기만 미리 넣고, 남은 휴식은 아래 보충에서 채운다
+            player_bench_games[p] = sorted(forced[p])
+            continue
         # 점수 낮은 순으로 앞 경기부터 배치 (offset으로 분산)
         offset = idx % (NUM_GAMES // max(q, 1))
         player_bench_games[p] = gen_spaced_slots(q, NUM_GAMES, offset)
@@ -939,23 +1018,28 @@ def build_external_rotation(players):
     last_bench = {p: -99 for p in players}
 
     for g in range(NUM_GAMES):
-        candidates = [p for p in game_bench_map[g] if bench_used[p] < bench_quota[p]]
+        must = [p for p in players if g in forced.get(p, ())]  # 휴식 지정 (반드시 벤치)
+        candidates = [p for p in game_bench_map[g]
+                      if p not in must and bench_used[p] + future_forced(forced, p, g) < bench_quota[p]]
 
         # bench_per_game 보다 많으면 점수 균형 기준 최적 조합 선택
-        if len(candidates) > bench_per_game:
+        if len(must) + len(candidates) > bench_per_game:
             best, best_err = None, float('inf')
-            for combo in _comb(candidates, bench_per_game):
+            for combo in _comb(candidates, bench_per_game - len(must)):
+                combo = must + list(combo)
                 active_score = sum(get_score(p) for p in players if p not in set(combo))
                 err = abs(active_score - avg_active)
                 if err < best_err:
                     best_err, best = err, list(combo)
             candidates = best
+        else:
+            candidates = must + candidates
 
         # bench_per_game 보다 적으면 보충
         while len(candidates) < bench_per_game:
             remaining_quota = [
                 p for p in players
-                if bench_used[p] < bench_quota[p] and p not in candidates
+                if bench_used[p] + future_forced(forced, p, g) < bench_quota[p] and p not in candidates
             ]
             if not remaining_quota:
                 break
@@ -976,6 +1060,13 @@ def build_external_rotation(players):
                 candidates.append(best_add)
             else:
                 break
+
+        # 휴식 지정으로 쿼터가 앞 경기에서 다 쓰였으면, 출전 인원을 맞추려고 덜 쉰 사람을 더 쉬게 한다
+        if len(candidates) < bench_per_game:
+            rest = [p for p in players if p not in candidates
+                    and not any(x > g for x in forced.get(p, ()))]
+            rest.sort(key=lambda p: (bench_used[p], 1 if last_bench[p] == g - 1 else 0, get_score(p)))
+            candidates += rest[:bench_per_game - len(candidates)]
 
         for p in candidates:
             bench_used[p] += 1
@@ -1038,11 +1129,38 @@ def make_odd_rotation(base_a, base_b, team_size, num_games=8):
             best_gap, best_c = gap, c
     c = best_c
 
+    # ── 휴식 지정: 화이트가 평소보다 많이 쉬어야 하는 경기는 임대경기로 만든다 ──
+    # 임대경기는 0경기가 아니고, 블랙이 1명 이상 쉬는 경기 바로 뒤여야 한다
+    can_loan = a_base >= 1
+    fb = forced_rest_for(B, [b_base + (1 if can_loan and g > 0 else 0) for g in range(num_games)])
+    need_loan = set()
+    for g in range(num_games):
+        on_b = [p for p in B if g in fb.get(p, ())]
+        if len(on_b) <= b_base:
+            continue
+        if a_base == 1 and (g - 1) in need_loan:  # 직전 경기도 임대경기면 블랙 벤치가 비어 임대할 사람이 없다
+            p = on_b[-1]
+            fb[p].discard(g)
+            _rest_warn(f"{p} {g + 1}경기 휴식: 바로 앞 경기와 겹쳐서 쉴 자리를 만들 수 없어요")
+            continue
+        need_loan.add(g)
+    is_loan = [g in need_loan for g in range(num_games)]
+    c = max(c, len(need_loan))
+    fa = forced_rest_for(A, [a_base - (1 if is_loan[g] else 0) for g in range(num_games)])
+
     # ── 임대경기 배치: 0경기 제외 + 인접 회피 (직전 경기 블랙 벤치가 복귀자 공급원) ──
-    is_loan = [False] * num_games
+    # 블랙 휴식 지정으로 블랙 벤치가 꽉 찬 경기는 임대경기로 만들지 않는다
     slots = [i for i in range(1, num_games, 2)] + [i for i in range(2, num_games, 2)]
-    for i in slots[:c]:
-        is_loan[i] = True
+    for i in slots:
+        if sum(is_loan) >= c:
+            break
+        full_a = sum(1 for p in A if i in fa.get(p, ())) >= a_base
+        # 블랙 벤치가 1명뿐이면 임대경기가 이어질 수 없다 (휴식 지정 때문에 넣은 임대경기를 지키려고 피한다)
+        next_to = need_loan and a_base == 1 and (
+            (i > 0 and is_loan[i - 1]) or (i + 1 < num_games and is_loan[i + 1]))
+        if not is_loan[i] and not full_a and not next_to:
+            is_loan[i] = True
+    c = sum(is_loan)
 
     # ── 팀별 전체 휴식 quota (낮은 점수 우선 휴식) ──
     def quota_for(team, total):
@@ -1053,42 +1171,49 @@ def make_odd_rotation(base_a, base_b, team_size, num_games=8):
         for p in order[:extra]:
             quota[p] += 1
         return quota
-    qa = quota_for(A, num_games * a_base - c)
-    qb = quota_for(B, num_games * b_base + c)
+    qa = apply_forced_quota(quota_for(A, num_games * a_base - c), fa)
+    qb = apply_forced_quota(quota_for(B, num_games * b_base + c), fb)
 
     used_a = {p: 0 for p in A}
     used_b = {p: 0 for p in B}
     last_a = {p: -99 for p in A}
     last_b = {p: -99 for p in B}
 
-    def pick(team, k, used, last, quota, g, remaining, exclude=()):
-        """경기별 벤치 선정: quota 균등, 연속 회피, 낮은 점수 우선."""
+    def pick(team, k, used, last, quota, g, remaining, exclude=(), forced=None):
+        """경기별 벤치 선정: 휴식 지정 먼저, quota 균등, 연속 회피, 낮은 점수 우선."""
+        forced = forced or {}
         ex = set(exclude)
-        must = [p for p in team if p not in ex
-                and 0 < quota[p] - used[p] >= remaining]
-        pool = [p for p in team if p not in ex
-                and used[p] < quota[p] and p not in must]
+        now = [p for p in team if g in forced.get(p, ())]
+        must = [p for p in team if p not in ex and p not in now
+                and 0 < quota[p] - used[p] - future_forced(forced, p, g) >= remaining - future_forced(forced, p, g)]
+        pool = [p for p in team if p not in ex and p not in now
+                and used[p] + future_forced(forced, p, g) < quota[p] and p not in must]
         pool.sort(key=lambda p: (1 if last[p] == g - 1 else 0,
                                  -(g - last[p]), get_score(p)))
-        bench = list(must)
+        bench = now + must
         for p in pool:
             if len(bench) >= k:
                 break
             bench.append(p)
+        if len(bench) < k:  # 휴식 지정으로 쿼터가 먼저 다 쓰였으면, 출전 인원을 맞추려고 덜 쉰 사람을 더 쉬게 한다
+            rest = [p for p in team if p not in ex and p not in bench and future_forced(forced, p, g) == 0]
+            rest.sort(key=lambda p: (used[p], 1 if last[p] == g - 1 else 0, get_score(p)))
+            bench += rest[:k - len(bench)]
         return bench[:k]
 
     prev_bench_a = []
     rot_a, rot_b = [], []
     for g in range(num_games):
         remaining = num_games - g
-        loan_cands = list(prev_bench_a) if is_loan[g] else []
+        # 이번 경기에 쉬기로 지정한 블랙 선수는 임대(출전)하지 않는다
+        loan_cands = [p for p in prev_bench_a if g not in fa.get(p, ())] if is_loan[g] else []
 
         def build(loan):
             # 블랙 벤치 (임대 선수는 '뛰는' 것이므로 벤치 후보에서 제외)
             bench_a = pick(A, a_base - (1 if loan else 0), used_a, last_a, qa,
-                           g, remaining, exclude=(loan,) if loan else ())
+                           g, remaining, exclude=(loan,) if loan else (), forced=fa)
             bench_b = pick(B, b_base + (1 if loan else 0), used_b, last_b, qb,
-                           g, remaining)
+                           g, remaining, forced=fb)
             a_field = [p for p in A if p not in set(bench_a) and p != loan]
             b_field = [p for p in B if p not in set(bench_b)]
             if loan:
@@ -1104,6 +1229,10 @@ def make_odd_rotation(base_a, base_b, team_size, num_games=8):
         else:
             bench_a, bench_b, a_field, b_field, _ = build(None)
 
+        for team, bench, forced in ((A, bench_a, fa), (B, bench_b, fb)):
+            for p in team:  # 자리가 모자라 빠진 휴식 지정은 알린다 (예: 임대할 사람이 없던 경기)
+                if g in forced.get(p, ()) and p not in bench:
+                    _rest_warn(f"{p} {g + 1}경기 휴식: 그 경기에 쉴 수 있는 자리가 없었어요")
         for p in bench_a:
             used_a[p] += 1
             last_a[p] = g
