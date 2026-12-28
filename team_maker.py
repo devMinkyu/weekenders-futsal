@@ -594,6 +594,367 @@ def assign_with_gk(team, gk, ideal_positions):
     return assign_positions(field, ideal_positions)
 
 
+# ─────────────────────────────────────────
+# 포지션 고정 배정 (기준 자리 유지)
+# ─────────────────────────────────────────
+# 선수마다 "기준 자리(home)"를 하나 정해 두고, 경기·GK가 바뀌어도 최대한 그 자리를 지킨다.
+#
+#  [휴식 없는 날]  경기 중 GK 를 돌린다. GK 가 바뀔 때 새 GK 자리를 직전 GK 가 이어받는다 (체인 교대)
+#                  → 매번 2명만 움직이고, 8경기 모두 같은 표.
+#  [휴식 있는 날]  경기당 GK 1명 고정. 휴식 경기를 포지션 기준으로 다시 짜고(기존 휴식 횟수는 그대로),
+#                  빈자리만 최소 인원으로 채운다.
+#
+# 포지션 규칙 (우선순위 순)
+#   P1. 기준 자리를 떠나는 사람 수 최소
+#   P2. 떠나는 사람은 1순위 > 2순위 > 인접(LB↔RB, CM→CB) > 그 외 순으로 맞는 자리
+#   P3. 이동은 점수 높은 사람이 하되, 이미 2번 움직인 사람은 피한다
+#   P4. 전에 서본 대체 자리를 다시 쓴다 (새 포지션 최소)
+# GK 규칙
+#   G1. 휴식+GK 합이 고른 것이 최우선, 한 사람이 GK 3번 이상 금지
+#   G2. 연속 GK 금지
+#   G3. 휴식 바로 앞뒤 경기 GK 는 가능하면 피한다 (약한 감점 — 공평함·포지션이 깨지면 허용)
+#   G4. GK 가 빠져도 아무도 안 움직이는 사람(기준 자리가 겹치는 사람) 우선
+
+class PositionPlanError(Exception):
+    """포지션 고정 배정을 만들 수 없음 → 호출한 쪽에서 기존 방식으로 돌아간다."""
+
+
+_ADJ_POS = {"LB": "RB", "RB": "LB", "CM": "CB"}
+_PLAN_MAX_TEAM = 12          # 팀원이 이보다 많으면 계산이 너무 커져서 기존 방식 사용
+_W_FAIR = 100                # 휴식+GK 합의 불균형 (제곱합)
+_W_DISRUPT = 1               # GK 때문에 기준 자리를 떠나는 사람 수
+_W_ADJ = 3                   # 휴식 바로 앞뒤 GK
+_W_CONSEC_GK = 30            # 연속 GK
+_REST_OPT_ITERS = 3000
+_GK_OPT_ITERS = 4000
+
+
+def _fit(p, pos):
+    """선수 p 가 pos 에 서는 적합도 (0 최고 ~ 3 최저). 미등록 선수는 어디든 무난(1)."""
+    p1, p2 = get_positions(p)
+    if p1 is None:
+        return 1
+    if pos == p1:
+        return 0
+    if pos == p2:
+        return 1
+    if pos in (_ADJ_POS.get(p1), _ADJ_POS.get(p2)):
+        return 2
+    return 3
+
+
+def _wcost(p, pos):
+    """자리 배정 비용. 안 맞는 자리일 땐 점수 높은 사람이 더 싸다 (점수 낮은 사람은 고정)."""
+    f = _fit(p, pos)
+    return f * 1000 + (f > 0) * (40 - get_score(p))
+
+
+def _assign_dp(players, slot_cost):
+    """players 를 슬롯 0..n-1 에 1:1 배정 (비트마스크 DP). slot_cost(p, idx) → 비용. 반환 (비용, 슬롯순 선수)"""
+    n = len(players)
+    dp = {0: (0, [])}
+    for idx in range(n):
+        nd = {}
+        for mask, (c, chosen) in dp.items():
+            for i, p in enumerate(players):
+                if mask >> i & 1:
+                    continue
+                m2 = mask | 1 << i
+                c2 = c + slot_cost(p, idx)
+                if m2 not in nd or c2 < nd[m2][0]:
+                    nd[m2] = (c2, chosen + [p])
+        dp = nd
+    return dp[(1 << n) - 1]
+
+
+_PERM_CACHE = {}
+
+
+def _perms(ideal):
+    """ideal 포지션의 서로 다른 순열 (정렬해서 항상 같은 순서)"""
+    key = tuple(ideal)
+    if key not in _PERM_CACHE:
+        _PERM_CACHE[key] = sorted(set(itertools.permutations(key)))
+    return _PERM_CACHE[key]
+
+
+def home_positions(team, ideal):
+    """팀 전원(벤치 포함)의 기준 자리 {선수: 포지션}. 모든 ideal 자리를 최소 1명이 맡는다."""
+    if len(team) > _PLAN_MAX_TEAM:
+        raise PositionPlanError("팀 인원이 너무 많음")
+    kinds = list(dict.fromkeys(ideal))
+    extra = len(team) - len(ideal)
+    if extra < 0:
+        raise PositionPlanError("팀 인원이 포지션 수보다 적음")
+    cap_extra = -(-extra // len(kinds)) if extra else 0     # 포지션별 추가 인원 상한
+    best = None
+    for ex in itertools.combinations_with_replacement(kinds, extra):
+        slots = list(ideal) + list(ex)
+        if any(slots.count(k) > ideal.count(k) + cap_extra for k in kinds):
+            continue
+        cost, order = _assign_dp(team, lambda p, i: _wcost(p, slots[i]))
+        if best is None or cost < best[0]:
+            best = (cost, dict(zip(order, slots)))
+    if best is None:
+        raise PositionPlanError("기준 자리를 정할 수 없음")
+    return best[1]
+
+
+def chain_cases(team, ideal):
+    """휴식 없는 팀: GK 순서 + 체인 교대. 반환 [(gk, {선수: 포지션}), ...] (팀원 수만큼 케이스)"""
+    n = len(team)
+    if n != len(ideal) + 1 or n > _PLAN_MAX_TEAM:
+        raise PositionPlanError("체인 교대를 만들 수 없는 인원")
+    best = None
+    for seq in _perms(ideal):
+        s = (None,) + seq        # s[k]: k번째 GK 가 원래 서던 자리 (0번 GK 는 자리 없음)
+
+        def cost(p, k):
+            if k == 0:
+                return _wcost(p, s[1]) * (n - 1)
+            if k == n - 1:
+                return _wcost(p, s[k]) * (n - 1)
+            return _wcost(p, s[k]) * k + _wcost(p, s[k + 1]) * (n - 1 - k)
+
+        c, order = _assign_dp(team, cost)
+        if best is None or c < best[0]:
+            best = (c, order, s)
+    _, order, s = best
+    pos = {order[k]: s[k] for k in range(1, n)}
+    cases = []
+    for k in range(n):
+        if k > 0:
+            pos[order[k - 1]] = s[k]     # 직전 GK 가 새 GK 가 비운 자리로
+        cases.append((order[k], {p: v for p, v in pos.items() if p != order[k]}))
+    return cases
+
+
+def _field_assign(field, ideal, home, moves, played):
+    """GK 를 뺀 필드 선수 → 포지션. 기준 자리 이탈 최소 → 적합도 → 3번째 이동 회피 → 점수 높은 사람 이동 → 새 포지션 최소"""
+    if len(field) != len(ideal):
+        raise PositionPlanError("출전 인원과 포지션 수가 다름")
+    best = None
+    for perm in _perms(ideal):
+        movers = [p for p, pos in zip(field, perm) if home.get(p) != pos]
+        key = (len(movers),
+               sum(_fit(p, pos) for p, pos in zip(field, perm) if home.get(p) != pos),
+               sum(1 for p in movers if moves[p] >= 2),
+               -sum(get_score(p) for p in movers),
+               sum(1 for p, pos in zip(field, perm) if pos not in played[p]))
+        if best is None or key < best[0]:
+            best = (key, dict(zip(field, perm)))
+    return best[1]
+
+
+def _uncovered(active, ideal, home):
+    """출전 선수의 기준 자리로 못 채우는 칸 수 (= 누군가 움직여야 하는 칸)"""
+    need = defaultdict(int)
+    for k in ideal:
+        need[k] += 1
+    have = defaultdict(int)
+    for p in active:
+        if p in home:
+            have[home[p]] += 1
+    return sum(max(0, need[k] - have[k]) for k in need)
+
+
+def _plan_seed(units):
+    import zlib
+    names = sorted(p for u in units for p in u["team"])
+    return zlib.crc32("|".join(names).encode("utf-8"))
+
+
+def _rebuild_rots(units, rest):
+    """휴식 경기표 rest[유닛][선수] = {경기 index} → 유닛별 rot [(active, bench, score)]. 임대 불가면 (None, None)"""
+    num_games = len(units[0]["rot"])
+    rots = [[] for _ in units]
+    loans = [None] * num_games
+    for g in range(num_games):
+        benches = [[p for p in u["team"] if g in rest[i][p]] for i, u in enumerate(units)]
+        if len(units) == 2 and units[1]["loan_games"][g]:
+            team_a = units[0]["team"]
+            cands = [p for p in team_a if (g - 1) in rest[0][p] and g not in rest[0][p]]
+            if not cands:
+                return None, None
+
+            def gap(loan):
+                a = [p for p in team_a if p not in benches[0] and p != loan]
+                b = [p for p in units[1]["team"] if p not in benches[1]] + [loan]
+                return abs(sum(get_score(x) for x in a) - sum(get_score(x) for x in b))
+            loans[g] = min(cands, key=gap)
+        for i, u in enumerate(units):
+            act = [p for p in u["team"] if p not in benches[i] and p != loans[g]]
+            if i == 1 and loans[g]:
+                act = act + [loans[g]]
+            rots[i].append((act, benches[i], sum(get_score(x) for x in act)))
+    return rots, loans
+
+
+def _rest_objective(units, rots, home, ideal):
+    num_games = len(rots[0])
+    unc = cons = gap = spread = 0
+    for i, u in enumerate(units):
+        for g in range(num_games):
+            unc += _uncovered(rots[i][g][0], ideal, home)
+        for p in u["team"]:
+            gs = sorted(g for g in range(num_games) if p in rots[i][g][1])
+            cons += sum(1 for a, b in zip(gs, gs[1:]) if b - a == 1)
+            spread += sum(max(0, 3 - (b - a)) for a, b in zip(gs, gs[1:]))
+    if len(units) == 2:
+        gap = sum(abs(rots[0][g][2] - rots[1][g][2]) for g in range(num_games))
+    return 100 * unc + 300 * cons + 5 * spread + gap
+
+
+def _optimize_rest(units, home, ideal):
+    """휴식 횟수는 그대로 두고 '누가 몇 경기째 쉬는지'만 포지션 기준으로 맞교환해서 다시 짠다."""
+    rng = random.Random(_plan_seed(units))
+    num_games = len(units[0]["rot"])
+    rest = [{p: {g for g in range(num_games) if p in u["rot"][g][1]} for p in u["team"]} for u in units]
+    rots, _ = _rebuild_rots(units, rest)
+    if rots is None:
+        raise PositionPlanError("휴식표를 다시 만들 수 없음")
+    best = _rest_objective(units, rots, home, ideal)
+    for _ in range(_REST_OPT_ITERS):
+        i = rng.randrange(len(units))
+        team = units[i]["team"]
+        if len(team) < 2:
+            continue
+        p, q = rng.sample(team, 2)
+        gp = [g for g in rest[i][p] if g not in rest[i][q] and (g + 1) not in FORCED_REST.get(p, ())]
+        gq = [g for g in rest[i][q] if g not in rest[i][p] and (g + 1) not in FORCED_REST.get(q, ())]
+        if not gp or not gq:
+            continue
+        a, b = rng.choice(sorted(gp)), rng.choice(sorted(gq))     # p 의 a경기 휴식 ↔ q 의 b경기 휴식
+        rest[i][p].remove(a); rest[i][p].add(b)
+        rest[i][q].remove(b); rest[i][q].add(a)
+        new_rots, _ = _rebuild_rots(units, rest)
+        score = _rest_objective(units, new_rots, home, ideal) if new_rots else None
+        if score is not None and score <= best:
+            best, rots = score, new_rots
+        else:
+            rest[i][p].remove(b); rest[i][p].add(a)
+            rest[i][q].remove(a); rest[i][q].add(b)
+    return rots
+
+
+def _choose_gks(units, rots, home, ideal):
+    """경기당 GK 1명을 두 팀 모두 한꺼번에 정한다. 휴식+GK 합이 고르게, 연속 GK 금지, 기준 자리 안 흔드는 사람 우선."""
+    rng = random.Random(_plan_seed(units) + 1)
+    num_games = len(rots[0])
+    rest_cnt = defaultdict(int)
+    rest_games = defaultdict(set)
+    for r in rots:
+        for g, (_, bench, _) in enumerate(r):
+            for p in bench:
+                rest_cnt[p] += 1
+                rest_games[p].add(g)
+    cand, disrupt = [], {}
+    for u, unit in enumerate(units):
+        per_game = []
+        for g, (active, _, _) in enumerate(rots[u]):
+            c = [p for p in active if p in unit["team"]]
+            if not c:
+                raise PositionPlanError("GK 후보 없음")
+            per_game.append(c)
+            for p in c:
+                fa = _field_assign([x for x in active if x != p], ideal, home,
+                                   {x: 0 for x in active}, {x: set() for x in active})
+                disrupt[(u, g, p)] = sum(1 for x, pos in fa.items() if home.get(x) != pos)
+        cand.append(per_game)
+    everyone = [p for unit in units for p in unit["team"]]
+
+    def score(sel):
+        gk = {p: 0 for p in everyone}
+        pen = 0
+        for u, games in enumerate(sel):
+            for g, p in enumerate(games):
+                gk[p] += 1
+                if g > 0 and games[g - 1] == p:
+                    pen += _W_CONSEC_GK
+                pen += _W_ADJ * (((g - 1) in rest_games[p]) + ((g + 1) in rest_games[p]))
+                pen += _W_DISRUPT * disrupt[(u, g, p)]
+        burden = [rest_cnt[p] + gk[p] for p in everyone]
+        mean = sum(burden) / len(burden)
+        pen += _W_FAIR * sum((b - mean) ** 2 for b in burden)
+        pen += _W_FAIR * sum(max(0, v - 2) for v in gk.values())
+        return pen
+
+    sel = []
+    for u, per_game in enumerate(cand):
+        cnt = {p: 0 for p in units[u]["team"]}
+        games = []
+        for c in per_game:
+            p = min(c, key=lambda x: (rest_cnt[x] + cnt[x], bool(games) and games[-1] == x, get_score(x)))
+            cnt[p] += 1
+            games.append(p)
+        sel.append(games)
+    best = score(sel)
+    for _ in range(_GK_OPT_ITERS):
+        u = rng.randrange(len(units))
+        g = rng.randrange(num_games)
+        old = sel[u][g]
+        new = rng.choice(cand[u][g])
+        if new == old:
+            continue
+        sel[u][g] = new
+        s = score(sel)
+        if s <= best:
+            best = s
+        else:
+            sel[u][g] = old
+    return sel
+
+
+def plan_positions(units, ideal):
+    """
+    units: [(팀원 리스트, rot)]  — 매칭이면 1개, 자체전이면 [블랙, 화이트] 2개.
+           rot = [(active, bench, score), ...] (기존 휴식 로테이션)
+    반환: (새 rots, layout)
+      layout = {'mode': 'chain', 'teams': [[(gk, {선수: 포지션}), ...케이스], ...]}   휴식 없음 (8경기 같은 표)
+             | {'mode': 'bench', 'teams': [[(gk, {선수: 포지션}), ...경기별], ...]}   휴식 있음 (경기당 GK 고정)
+    만들 수 없으면 (원래 rots, None) → 기존 방식으로 표시한다.
+    """
+    orig = [rot for _, rot in units]
+    try:
+        us = [{"team": list(team), "rot": rot} for team, rot in units]
+        no_bench = all(not bench for u in us for _, bench, _ in u["rot"]) and \
+            all(set(a) <= set(u["team"]) for u in us for a, _, _ in u["rot"])
+        if no_bench:
+            return orig, {"mode": "chain", "teams": [chain_cases(u["team"], ideal) for u in us]}
+
+        homes = [home_positions(u["team"], ideal) for u in us]
+        home = {k: v for h in homes for k, v in h.items()}      # 임대 선수는 원래 팀 기준 자리 그대로
+        if len(us) == 2:
+            us[1]["loan_games"] = [bool(set(a) - set(us[1]["team"])) for a, _, _ in us[1]["rot"]]
+        rots = _optimize_rest(us, home, ideal)
+        gks = _choose_gks(us, rots, home, ideal)
+
+        moves = defaultdict(int)
+        played = defaultdict(set)
+        teams = []
+        for i, u in enumerate(us):
+            games = []
+            for g, (active, _, _) in enumerate(rots[i]):
+                gk = gks[i][g]
+                fa = _field_assign([x for x in active if x != gk], ideal, home, moves, played)
+                for x, pos in fa.items():
+                    if home.get(x) != pos:
+                        moves[x] += 1
+                    played[x].add(pos)
+                games.append((gk, fa))
+            teams.append(games)
+        return rots, {"mode": "bench", "teams": teams}
+    except PositionPlanError:
+        return orig, None
+
+
+def layout_cases(layout, team_idx, game):
+    """layout 에서 team_idx 팀의 game 경기 GK 케이스 [(gk, {선수: 포지션}), ...]"""
+    if layout['mode'] == 'chain':
+        return layout['teams'][team_idx]
+    return [layout['teams'][team_idx][game]]
+
+
 def print_gk_cases(team, team_label, ideal_positions):
     """GK별 포지션을 누적 순환 방식으로 출력 — 케이스마다 포지션이 골고루 돌아감"""
     seen = []
@@ -614,7 +975,7 @@ def print_gk_cases(team, team_label, ideal_positions):
     print()
 
 
-def print_game_schedule(team_a, team_b, rot_a, rot_b, ideal, num_games, label="메인팀"):
+def print_game_schedule(team_a, team_b, rot_a, rot_b, ideal, num_games, label="메인팀", layout=None):
     """경기별로 벤치 + GK 포지션을 한 줄씩 컴팩트하게 출력"""
     seen = []
     for p in ideal:
@@ -650,8 +1011,12 @@ def print_game_schedule(team_a, team_b, rot_a, rot_b, ideal, num_games, label="�
         active_gk_order_b = ([p for p in gk_order_b if p in set_b]
                              + [p for p in active_b if p not in set(gk_order_b)])
 
-        cases_a = assign_all_cases(active_gk_order_a, ideal)
-        cases_b = assign_all_cases(active_gk_order_b, ideal)
+        if layout:   # 포지션 고정 배정 (plan_positions)
+            cases_a = layout_cases(layout, 0, g)
+            cases_b = layout_cases(layout, 1, g)
+        else:
+            cases_a = assign_all_cases(active_gk_order_a, ideal)
+            cases_b = assign_all_cases(active_gk_order_b, ideal)
 
         # 헤더
         L = 68
@@ -928,6 +1293,15 @@ def make_fixed_team_rotation(team, num_games, bench_per_team):
 
 
 def build_external_rotation(players):
+    """외부 매칭 로테이션 + 포지션 고정 배정. 반환 dict 에 'layout' (없으면 None) 이 추가된다."""
+    ext = _build_external_rotation_base(players)
+    (rotation,), layout = plan_positions([(ext['players'], ext['rotation'])], ext['ideal'])
+    ext['rotation'] = rotation
+    ext['layout'] = layout
+    return ext
+
+
+def _build_external_rotation_base(players):
     """
     10명 미만 외부 매칭 모드.
     우리팀 6명 출전, 나머지 벤치 로테이션. 8경기.
@@ -1328,6 +1702,7 @@ def build_rotation(players, fixed_same=None, fixed_diff=None, seven_v_seven=Fals
         a_size = (n + 1) // 2
         base_a, base_b = find_best(a_size, fixed_same=fs, fixed_diff=fd)
         rot_a, rot_b = make_odd_rotation(base_a, base_b, team_size, NUM_GAMES)
+        (rot_a, rot_b), main_layout = plan_positions([(base_a, rot_a), (base_b, rot_b)], ideal)
         spare = None
     else:
         size = n // 2                       # 홀수면 큰 팀이 1명 더 (벤치 로테이션으로 흡수)
@@ -1337,14 +1712,16 @@ def build_rotation(players, fixed_same=None, fixed_diff=None, seven_v_seven=Fals
         base_a, base_b = find_best(a_size, fixed_same=fs, fixed_diff=fd)
         rot_a = make_fixed_team_rotation(base_a, NUM_GAMES, bench_a)
         rot_b = make_fixed_team_rotation(base_b, NUM_GAMES, bench_b)
+        (rot_a, rot_b), main_layout = plan_positions([(base_a, rot_a), (base_b, rot_b)], ideal)
         sp_a, sp_b = find_best(a_size, fixed_same=fs, fixed_diff=fd)
         sp_rot_a = make_fixed_team_rotation(sp_a, NUM_GAMES, bench_a)
         sp_rot_b = make_fixed_team_rotation(sp_b, NUM_GAMES, bench_b)
-        spare = {'base_a': sp_a, 'base_b': sp_b, 'rot_a': sp_rot_a, 'rot_b': sp_rot_b}
+        (sp_rot_a, sp_rot_b), sp_layout = plan_positions([(sp_a, sp_rot_a), (sp_b, sp_rot_b)], ideal)
+        spare = {'base_a': sp_a, 'base_b': sp_b, 'rot_a': sp_rot_a, 'rot_b': sp_rot_b, 'layout': sp_layout}
 
     return {
         'n': n, 'team_size': team_size, 'ideal': ideal, 'num_games': NUM_GAMES,
-        'main':  {'base_a': base_a, 'base_b': base_b, 'rot_a': rot_a, 'rot_b': rot_b},
+        'main':  {'base_a': base_a, 'base_b': base_b, 'rot_a': rot_a, 'rot_b': rot_b, 'layout': main_layout},
         'spare': spare,
     }
 
@@ -1403,9 +1780,11 @@ def main():
         base_b = best_team_b  # 화이트 (작은팀)
 
         rot_a_full, rot_b_full = make_odd_rotation(base_a, base_b, team_size, NUM_GAMES)
+        (rot_a_full, rot_b_full), layout = plan_positions(
+            [(base_a, rot_a_full), (base_b, rot_b_full)], ideal)
 
         print()
-        print_game_schedule(base_a, base_b, rot_a_full, rot_b_full, ideal, NUM_GAMES, "⚽ 메인팀")
+        print_game_schedule(base_a, base_b, rot_a_full, rot_b_full, ideal, NUM_GAMES, "⚽ 메인팀", layout)
 
     else:
         # ── 짝수(10/12/14명): 기존 로직 ─────────────────────────────
@@ -1433,9 +1812,10 @@ def main():
 
         rot_a = make_fixed_team_rotation(base_a, NUM_GAMES, bench_per_team)
         rot_b = make_fixed_team_rotation(base_b, NUM_GAMES, bench_per_team)
+        (rot_a, rot_b), layout = plan_positions([(base_a, rot_a), (base_b, rot_b)], ideal)
 
         print()
-        print_game_schedule(base_a, base_b, rot_a, rot_b, ideal, NUM_GAMES, "⚽ 메인팀")
+        print_game_schedule(base_a, base_b, rot_a, rot_b, ideal, NUM_GAMES, "⚽ 메인팀", layout)
 
     # ── 스페어팀 (짝수일 때만) ────────────────────────────────────
     if n % 2 == 0:
@@ -1456,10 +1836,12 @@ def main():
 
         sp_rot_a = make_fixed_team_rotation(best_sp_a, NUM_GAMES, bench_per_team)
         sp_rot_b = make_fixed_team_rotation(best_sp_b, NUM_GAMES, bench_per_team)
+        (sp_rot_a, sp_rot_b), sp_layout = plan_positions(
+            [(best_sp_a, sp_rot_a), (best_sp_b, sp_rot_b)], ideal)
 
         print()
         print_game_schedule(best_sp_a, best_sp_b, sp_rot_a, sp_rot_b, ideal, NUM_GAMES,
-                            "🔄 스페어팀 (메인팀 밸런스 무너졌을 때 사용)")
+                            "🔄 스페어팀 (메인팀 밸런스 무너졌을 때 사용)", sp_layout)
 
 
 if __name__ == "__main__":

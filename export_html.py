@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from team_maker import (
     MEMBERS, determine_format, get_score, get_grade, get_positions,
-    assign_all_cases, build_rotation, build_external_rotation, build_small_self,
+    assign_all_cases, build_rotation, build_external_rotation, build_small_self, layout_cases,
     resolve_names, resolve_name, AmbiguousNameError, NotEnoughPlayersError,
 )
 try:
@@ -122,7 +122,7 @@ def build_pos_map(gk, pm, field_pos):
     return result
 
 # ── 데이터를 JSON으로 직렬화 ──────────────────────────────────
-def build_section_data(team_a, team_b, rot_a, rot_b, ideal, num_games):
+def build_section_data(team_a, team_b, rot_a, rot_b, ideal, num_games, layout=None):
     seen = []
     for p in ideal:
         if p not in seen:
@@ -172,8 +172,12 @@ def build_section_data(team_a, team_b, rot_a, rot_b, ideal, num_games):
         prev_order_a = active_gk_a
         prev_order_b = active_gk_b
 
-        cases_a = assign_all_cases(active_gk_a, ideal)
-        cases_b = assign_all_cases(active_gk_b, ideal)
+        if layout:   # 포지션 고정 배정: 기준 자리 유지 (휴식 없음=GK 체인 교대 / 휴식 있음=경기당 GK 고정)
+            cases_a = layout_cases(layout, 0, g)
+            cases_b = layout_cases(layout, 1, g)
+        else:
+            cases_a = assign_all_cases(active_gk_a, ideal)
+            cases_b = assign_all_cases(active_gk_b, ideal)
 
         cases_svg = []
         for idx in range(max(len(cases_a), len(cases_b))):
@@ -220,6 +224,8 @@ def build_section_data(team_a, team_b, rot_a, rot_b, ideal, num_games):
             "bench_b": ', '.join(bench_b) if bench_b else '-',
             "bench_a_list": list(bench_a),
             "bench_b_list": list(bench_b),
+            "gk_a": cases_a[0][0] if cases_a else '',
+            "gk_b": cases_b[0][0] if cases_b else '',
             "cases": cases_svg,
             "player_pos": {**player_pos_a, **player_pos_b},
             "player_team": {**team_label_a, **team_label_b},
@@ -281,7 +287,10 @@ def build_external_section(ext):
             if p not in result:
                 result.append(p)
         prev_order = result
-        cases = assign_all_cases(result, ideal)
+        if ext.get('layout'):
+            cases = layout_cases(ext['layout'], 0, len(games))
+        else:
+            cases = assign_all_cases(result, ideal)
         cases_svg = []
         player_pos = {}
         for gk, pm in cases:
@@ -425,12 +434,14 @@ def generate_html(players=None, game_mode=None, open_browser=True, save_members=
         rot_a     = result['main']['rot_a']
         rot_b     = result['main']['rot_b']
 
-        main_data = build_section_data(base_a, base_b, rot_a, rot_b, ideal, NUM_GAMES)
+        main_data = build_section_data(base_a, base_b, rot_a, rot_b, ideal, NUM_GAMES,
+                                       result['main'].get('layout'))
 
         spare_data = None
         if result['spare']:
             sp = result['spare']
-            spare_data = build_section_data(sp['base_a'], sp['base_b'], sp['rot_a'], sp['rot_b'], ideal, NUM_GAMES)
+            spare_data = build_section_data(sp['base_a'], sp['base_b'], sp['rot_a'], sp['rot_b'], ideal, NUM_GAMES,
+                                            sp.get('layout'))
 
         all_data = [main_data] if spare_data is None else [main_data, spare_data]
         data_js  = f"const DATA = {json.dumps(all_data, ensure_ascii=False)};"
@@ -741,7 +752,9 @@ function renderSection(si) {{
   teamTabHtml += '</div>';
 
   // GK 네비게이션
-  const gkNav = '<div class="case-nav">'
+  const gkNav = cases.length === 1
+    ? '<div class="case-nav"><span class="case-indicator">🧤 GK <b>' + (st.team === 0 ? game.gk_a : game.gk_b) + '</b> <span style="font-size:.85rem;color:#888;font-weight:400">(이 경기 고정)</span></span></div>'
+    : '<div class="case-nav">'
     + '<button data-action="gk" data-si="' + si + '" data-delta="-1"' + (ci===0 ? ' disabled' : '') + '>‹</button>'
     + '<span class="case-indicator">⚽ ' + (ci+1) + '번 GK 포지션 <span style="font-size:.85rem;color:#888;font-weight:400">/ 총 ' + cases.length + '회전</span></span>'
     + '<button data-action="gk" data-si="' + si + '" data-delta="1"' + (ci===cases.length-1 ? ' disabled' : '') + '>›</button>'
@@ -870,7 +883,9 @@ function renderExternal() {{
     : '';
 
   // GK 네비
-  const gkNav = '<div class="case-nav">'
+  const gkNav = game.cases.length === 1
+    ? '<div class="case-nav"><span class="case-indicator">🧤 GK <b>' + c.gk + '</b> <span style="font-size:.85rem;color:#888;font-weight:400">(이 경기 고정)</span></span></div>'
+    : '<div class="case-nav">'
     + '<button data-action="ext-gk" data-delta="-1"' + (ci===0?' disabled':'') + '>‹</button>'
     + '<span class="case-indicator">⚽ ' + (ci+1) + '번 GK 포지션 <span style="font-size:.85rem;color:#888;font-weight:400">/ 총 ' + game.cases.length + '회전</span></span>'
     + '<button data-action="ext-gk" data-delta="1"' + (ci===game.cases.length-1?' disabled':'') + '>›</button>'
