@@ -240,11 +240,14 @@ def build_section_data(team_a, team_b, rot_a, rot_b, ideal, num_games, layout=No
         for g in games:
             benched = [x.strip() for x in (g['bench_a'] + ',' + g['bench_b']).split(',') if x.strip()]
             row.append('bench' if p in benched else 'play')
-        bench_summary.append({
+        item = {
             'name': p,
             'row': row,
             'count': row.count('bench'),
-        })
+        }
+        if layout and layout['mode'] == 'bench':   # 경기당 GK 고정 → 내가 GK 서는 경기
+            item['gk_games'] = [i + 1 for i, g in enumerate(games) if p in (g['gk_a'], g['gk_b'])]
+        bench_summary.append(item)
 
     return {
         "team_a": team_a,
@@ -321,7 +324,10 @@ def build_external_section(ext):
     bench_summary = []
     for p in players:
         row = ['bench' if p in g['bench'].split(', ') else 'play' for g in games]
-        bench_summary.append({'name': p, 'row': row, 'count': row.count('bench')})
+        item = {'name': p, 'row': row, 'count': row.count('bench')}
+        if ext.get('layout') and ext['layout']['mode'] == 'bench':
+            item['gk_games'] = [i + 1 for i, g in enumerate(games) if g['cases'][0]['gk'] == p]
+        bench_summary.append(item)
 
     return {
         "players": players,
@@ -549,6 +555,7 @@ body {{ font-family: -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans
                           font-weight: 600; white-space: nowrap;
                           display: inline-block; min-width: 160px; text-align: center; }}
 .bench-tag {{ background: #ffebee; color: #c62828; }}
+.gk-tag {{ background: #e3f2fd; color: #1565c0; border-radius: 20px; padding: 3px 10px; font-size: .82rem; font-weight: 600; }}
 .no-bench  {{ background: #e8f5e9; color: #2e7d32; }}
 
 /* 소수 자체전 */
@@ -792,7 +799,9 @@ function renderSection(si) {{
         const tag = benchGames.length > 0
           ? '<span class="bench-tag">벤치 ' + r.count + '회 (' + benchGames.join(', ') + ')</span>'
           : '<span class="no-bench">✓ 전경기 출전</span>';
-        return '<div class="bench-item"><span class="bname clickable" data-player="' + r.name + '" data-si="' + si + '">' + r.name + '</span>' + tag + '</div>';
+        const gkTag = r.gk_games && r.gk_games.length
+          ? '<span class="gk-tag">🧤 GK ' + r.gk_games.length + '회 (' + r.gk_games.map(function(x){{ return x + '경기'; }}).join(', ') + ')</span>' : '';
+        return '<div class="bench-item"><span class="bname clickable" data-player="' + r.name + '" data-si="' + si + '">' + r.name + '</span>' + tag + gkTag + '</div>';
       }}).join('');
     }}
 
@@ -865,13 +874,16 @@ function renderExternal() {{
       }}).join('')
     + '</div></div></div>';
 
-  // 경기 탭바
-  html += '<div class="game-tabbar">';
-  EXT.games.forEach(function(_, gi) {{
-    const act = gi === extState.game ? 'active' : '';
-    html += '<button class="game-tab ' + act + '" data-action="ext-game" data-gi="' + gi + '">' + (gi+1) + '경기</button>';
-  }});
-  html += '</div>';
+  // 경기 탭바 — 쉬는 사람이 없으면 모든 경기가 같은 표라서 숨긴다
+  const extHasBench = EXT.games.some(function(g){{ return g.bench !== '-'; }});
+  if (extHasBench) {{
+    html += '<div class="game-tabbar">';
+    EXT.games.forEach(function(_, gi) {{
+      const act = gi === extState.game ? 'active' : '';
+      html += '<button class="game-tab ' + act + '" data-action="ext-game" data-gi="' + gi + '">' + (gi+1) + '경기</button>';
+    }});
+    html += '</div>';
+  }}
 
   const game = EXT.games[extState.game];
   const ci   = Math.min(extState.gkCase, game.cases.length - 1);
@@ -905,7 +917,9 @@ function renderExternal() {{
       const tag = benchGames.length > 0
         ? '<span class="bench-tag">벤치 ' + r.count + '회 (' + benchGames.join(', ') + ')</span>'
         : '<span class="no-bench">✓ 전경기 출전</span>';
-      html += '<div class="bench-item"><span class="bname clickable" data-player="' + r.name + '" data-si="ext">' + r.name + '</span>' + tag + '</div>';
+      const gkTag = r.gk_games && r.gk_games.length
+        ? '<span class="gk-tag">🧤 GK ' + r.gk_games.length + '회 (' + r.gk_games.map(function(x){{ return x + '경기'; }}).join(', ') + ')</span>' : '';
+      html += '<div class="bench-item"><span class="bname clickable" data-player="' + r.name + '" data-si="ext">' + r.name + '</span>' + tag + gkTag + '</div>';
     }});
     html += '</div></div>';
   }}

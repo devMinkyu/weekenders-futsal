@@ -610,7 +610,8 @@ def assign_with_gk(team, gk, ideal_positions):
 #   P3. 이동은 점수 높은 사람이 하되, 이미 2번 움직인 사람은 피한다
 #   P4. 전에 서본 대체 자리를 다시 쓴다 (새 포지션 최소)
 # GK 규칙
-#   G1. 휴식+GK 합이 고른 것이 최우선, 한 사람이 GK 3번 이상 금지
+#   G1. 휴식 횟수는 기존 로테이션 그대로(가능한 만큼 모두 한 번씩 쉼). 그다음 모든 사람이 GK 1번 이상,
+#       남는 GK 는 덜 쉰 사람에게. 한 사람이 GK 3번 이상 금지
 #   G2. 연속 GK 금지
 #   G3. 휴식 바로 앞뒤 경기 GK 는 가능하면 피한다 (약한 감점 — 공평함·포지션이 깨지면 허용)
 #   G4. GK 가 빠져도 아무도 안 움직이는 사람(기준 자리가 겹치는 사람) 우선
@@ -621,7 +622,8 @@ class PositionPlanError(Exception):
 
 _ADJ_POS = {"LB": "RB", "RB": "LB", "CM": "CB"}
 _PLAN_MAX_TEAM = 12          # 팀원이 이보다 많으면 계산이 너무 커져서 기존 방식 사용
-_W_FAIR = 100                # 휴식+GK 합의 불균형 (제곱합)
+_W_FAIR = 100                # 휴식+GK 합의 불균형 (제곱합) — 모두 GK 1번씩 한 뒤 남는 GK 를 덜 쉰 사람에게 주는 기준
+_W_GK_ONCE = 10000           # GK 를 한 번도 못 하는 사람 (휴식 우선 → 그다음 모든 사람이 GK 1번 이상)
 _W_DISRUPT = 1               # GK 때문에 기준 자리를 떠나는 사람 수
 _W_ADJ = 3                   # 휴식 바로 앞뒤 GK
 _W_CONSEC_GK = 30            # 연속 GK
@@ -873,6 +875,7 @@ def _choose_gks(units, rots, home, ideal):
                     pen += _W_CONSEC_GK
                 pen += _W_ADJ * (((g - 1) in rest_games[p]) + ((g + 1) in rest_games[p]))
                 pen += _W_DISRUPT * disrupt[(u, g, p)]
+        pen += _W_GK_ONCE * sum(1 for p in everyone if gk[p] == 0)
         burden = [rest_cnt[p] + gk[p] for p in everyone]
         mean = sum(burden) / len(burden)
         pen += _W_FAIR * sum((b - mean) ** 2 for b in burden)
@@ -884,7 +887,7 @@ def _choose_gks(units, rots, home, ideal):
         cnt = {p: 0 for p in units[u]["team"]}
         games = []
         for c in per_game:
-            p = min(c, key=lambda x: (rest_cnt[x] + cnt[x], bool(games) and games[-1] == x, get_score(x)))
+            p = min(c, key=lambda x: (cnt[x], rest_cnt[x], bool(games) and games[-1] == x, get_score(x)))
             cnt[p] += 1
             games.append(p)
         sel.append(games)
