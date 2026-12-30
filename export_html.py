@@ -641,7 +641,7 @@ body {{ font-family: -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans
 {data_js}
 {ext_data_js}
 {small_js}
-const posMap = {json.dumps({p: (lambda pos: f"{pos[0]}/{pos[1]}" if pos[0] else "")(get_positions(p)) for p in players}, ensure_ascii=False)};
+const posMap = {json.dumps({p: (lambda pos: (f"{pos[0]}/{pos[1]}" if pos[1] else pos[0]) if pos[0] else "")(get_positions(p)) for p in players}, ensure_ascii=False)};
 
 // 섹션별 상태: game(경기), gkCase(GK 케이스), team(0=블랙,1=화이트)
 const state = [

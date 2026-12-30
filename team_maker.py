@@ -7,7 +7,7 @@ from collections import defaultdict
 
 from grades import PLAYER_ABILITIES, MERCENARY_GRADE, player_score, ABILITY_KEYS
 from members import MEMBERS
-from positions import PLAYER_POSITIONS, IDEAL_POSITIONS, IDEAL_POSITIONS_5, IDEAL_POSITIONS_6, IDEAL_POSITIONS_7
+from positions import PLAYER_POSITIONS, PINNED_POSITIONS, IDEAL_POSITIONS, IDEAL_POSITIONS_5, IDEAL_POSITIONS_6, IDEAL_POSITIONS_7
 
 
 # ─────────────────────────────────────────
@@ -645,8 +645,25 @@ def _fit(p, pos):
     return 3
 
 
-def _wcost(p, pos):
-    """자리 배정 비용. 안 맞는 자리일 땐 점수 높은 사람이 더 싸다 (점수 낮은 사람은 고정)."""
+_PIN_COST = 10 ** 7          # 포지션 고정 선수를 다른 자리에 세우는 비용 (사실상 불가)
+
+
+def effective_pins(team, ideal):
+    """이 팀에서 실제로 지킬 포지션 고정 {선수: 포지션}.
+    ideal 에 없는 포지션이거나, 같은 포지션 고정자가 자리 수보다 많으면 넘치는 사람은 고정하지 않는다."""
+    pins, used = {}, defaultdict(int)
+    for p in team:
+        pos = PINNED_POSITIONS.get(p)
+        if pos and used[pos] < ideal.count(pos):
+            pins[p] = pos
+            used[pos] += 1
+    return pins
+
+
+def _wcost(p, pos, pins=None):
+    """자리 배정 비용. 안 맞는 자리일 땐 점수 높은 사람이 더 싸다 (점수 낮은 사람은 고정). 포지션 고정 선수는 다른 자리 불가."""
+    if pins and p in pins and pos != pins[p]:
+        return _PIN_COST
     f = _fit(p, pos)
     return f * 1000 + (f > 0) * (40 - get_score(p))
 
@@ -680,7 +697,7 @@ def _perms(ideal):
     return _PERM_CACHE[key]
 
 
-def home_positions(team, ideal):
+def home_positions(team, ideal, pins=None):
     """팀 전원(벤치 포함)의 기준 자리 {선수: 포지션}. 모든 ideal 자리를 최소 1명이 맡는다."""
     if len(team) > _PLAN_MAX_TEAM:
         raise PositionPlanError("팀 인원이 너무 많음")
@@ -694,7 +711,7 @@ def home_positions(team, ideal):
         slots = list(ideal) + list(ex)
         if any(slots.count(k) > ideal.count(k) + cap_extra for k in kinds):
             continue
-        cost, order = _assign_dp(team, lambda p, i: _wcost(p, slots[i]))
+        cost, order = _assign_dp(team, lambda p, i: _wcost(p, slots[i], pins))
         if best is None or cost < best[0]:
             best = (cost, dict(zip(order, slots)))
     if best is None:
@@ -702,11 +719,55 @@ def home_positions(team, ideal):
     return best[1]
 
 
-def chain_cases(team, ideal):
+def _pinned_chain_cases(team, ideal, pins):
+    """포지션 고정 선수가 있는 휴식 없는 팀: GK 를 마치면 고정 선수는 반드시 자기 자리로 돌아온다.
+    GK 교대 때 직전 GK 는 새 GK 자리를 이어받되, 고정 선수면 자기 자리로 가고 그 자리에 있던 사람이 새 GK 자리로 옮긴다.
+    GK 순서와 처음 배치는 전부 따져서 (이동 인원 → 적합도) 가장 좋은 것을 고른다."""
+    n = len(team)
+    table = {(p, pos): _wcost(p, pos, pins) for p in team for pos in set(ideal)}
+    best = None
+    for gk0 in team:
+        field0 = [p for p in team if p != gk0]
+        cost0, order0 = _assign_dp(field0, lambda p, i: table[(p, ideal[i])])
+        if cost0 >= _PIN_COST:
+            continue
+        start = {p: ideal[i] for i, p in enumerate(order0)}
+        for rest in itertools.permutations(field0):
+            pos = dict(start)
+            prev_gk = gk0
+            moves = fit = 0
+            seq = [(gk0, dict(pos))]
+            fit += sum(table[(p, v)] for p, v in pos.items())
+            for y in rest:
+                new = dict(pos)
+                y_spot = new.pop(y)
+                x = prev_gk
+                if x in pins and pins[x] != y_spot:
+                    q = pins[x]
+                    occ = next(p for p, v in sorted(new.items(), key=lambda kv: kv[0] in pins) if v == q)
+                    new[occ] = y_spot
+                    new[x] = q
+                else:
+                    new[x] = y_spot
+                moves += sum(1 for p in new if p in pos and new[p] != pos[p]) + 1   # 위치가 바뀐 사람 + 새 GK
+                fit += sum(table[(p, v)] for p, v in new.items())
+                seq.append((y, dict(new)))
+                pos, prev_gk = new, y
+            key = (moves, fit)
+            if best is None or key < best[0]:
+                best = (key, seq)
+    if best is None:
+        raise PositionPlanError("포지션 고정 체인 교대를 만들 수 없음")
+    return best[1]
+
+
+def chain_cases(team, ideal, pins=None):
     """휴식 없는 팀: GK 순서 + 체인 교대. 반환 [(gk, {선수: 포지션}), ...] (팀원 수만큼 케이스)"""
     n = len(team)
     if n != len(ideal) + 1 or n > _PLAN_MAX_TEAM:
         raise PositionPlanError("체인 교대를 만들 수 없는 인원")
+    if pins and any(p in pins for p in team):
+        return _pinned_chain_cases(team, ideal, pins)
     best = None
     for seq in _perms(ideal):
         s = (None,) + seq        # s[k]: k번째 GK 가 원래 서던 자리 (0번 GK 는 자리 없음)
@@ -731,14 +792,15 @@ def chain_cases(team, ideal):
     return cases
 
 
-def _field_assign(field, ideal, home, moves, played):
+def _field_assign(field, ideal, home, moves, played, pins=None):
     """GK 를 뺀 필드 선수 → 포지션. 기준 자리 이탈 최소 → 적합도 → 3번째 이동 회피 → 점수 높은 사람 이동 → 새 포지션 최소"""
     if len(field) != len(ideal):
         raise PositionPlanError("출전 인원과 포지션 수가 다름")
     best = None
     for perm in _perms(ideal):
         movers = [p for p, pos in zip(field, perm) if home.get(p) != pos]
-        key = (len(movers),
+        key = (sum(1 for p, pos in zip(field, perm) if pins and p in pins and pins[p] != pos),   # 포지션 고정 어김 (0 이어야 함)
+               len(movers),
                sum(_fit(p, pos) for p, pos in zip(field, perm) if home.get(p) != pos),
                sum(1 for p in movers if moves[p] >= 2),
                -sum(get_score(p) for p in movers),
@@ -839,7 +901,7 @@ def _optimize_rest(units, home, ideal):
     return rots
 
 
-def _choose_gks(units, rots, home, ideal):
+def _choose_gks(units, rots, home, ideal, pins=None):
     """경기당 GK 1명을 두 팀 모두 한꺼번에 정한다. 휴식+GK 합이 고르게, 연속 GK 금지, 기준 자리 안 흔드는 사람 우선."""
     rng = random.Random(_plan_seed(units) + 1)
     num_games = len(rots[0])
@@ -860,7 +922,7 @@ def _choose_gks(units, rots, home, ideal):
             per_game.append(c)
             for p in c:
                 fa = _field_assign([x for x in active if x != p], ideal, home,
-                                   {x: 0 for x in active}, {x: set() for x in active})
+                                   {x: 0 for x in active}, {x: set() for x in active}, pins)
                 disrupt[(u, g, p)] = sum(1 for x, pos in fa.items() if home.get(x) != pos)
         cand.append(per_game)
     everyone = [p for unit in units for p in unit["team"]]
@@ -923,14 +985,17 @@ def plan_positions(units, ideal):
         no_bench = all(not bench for u in us for _, bench, _ in u["rot"]) and \
             all(set(a) <= set(u["team"]) for u in us for a, _, _ in u["rot"])
         if no_bench:
-            return orig, {"mode": "chain", "teams": [chain_cases(u["team"], ideal) for u in us]}
+            return orig, {"mode": "chain", "teams": [chain_cases(u["team"], ideal, effective_pins(u["team"], ideal))
+                                                     for u in us]}
 
-        homes = [home_positions(u["team"], ideal) for u in us]
+        unit_pins = [effective_pins(u["team"], ideal) for u in us]
+        pins = {k: v for d in unit_pins for k, v in d.items()}      # 임대 선수의 고정 포지션도 그대로 지킨다
+        homes = [home_positions(u["team"], ideal, unit_pins[i]) for i, u in enumerate(us)]
         home = {k: v for h in homes for k, v in h.items()}      # 임대 선수는 원래 팀 기준 자리 그대로
         if len(us) == 2:
             us[1]["loan_games"] = [bool(set(a) - set(us[1]["team"])) for a, _, _ in us[1]["rot"]]
         rots = _optimize_rest(us, home, ideal)
-        gks = _choose_gks(us, rots, home, ideal)
+        gks = _choose_gks(us, rots, home, ideal, pins)
 
         moves = defaultdict(int)
         played = defaultdict(set)
@@ -939,7 +1004,7 @@ def plan_positions(units, ideal):
             games = []
             for g, (active, _, _) in enumerate(rots[i]):
                 gk = gks[i][g]
-                fa = _field_assign([x for x in active if x != gk], ideal, home, moves, played)
+                fa = _field_assign([x for x in active if x != gk], ideal, home, moves, played, pins)
                 for x, pos in fa.items():
                     if home.get(x) != pos:
                         moves[x] += 1
@@ -1141,7 +1206,7 @@ def print_statistics(schedule, players):
         total  = sum(running_tm[p][o] for o in players if o != p)
         rest   = f" (벤치 {rest_count[p]}회)" if rest_count[p] else ""
         pos1, pos2 = get_positions(p)
-        pos_str = f"{pos1}/{pos2}" if pos1 else "-"
+        pos_str = (f"{pos1}/{pos2}" if pos2 else pos1) if pos1 else "-"
         print(f"{p+tag:<12} {emoji+grade:<7} {pos_str:<10} {seq:<25} {total}회{rest}")
 
     print("=" * W)
@@ -1653,6 +1718,7 @@ def build_rotation(players, fixed_same=None, fixed_diff=None, seven_v_seven=Fals
         fixed_same = fixed_same or []
         fixed_diff = fixed_diff or []
         best_a, best_b, best_diff = None, None, float('inf')
+        pin_fallback = (float('inf'), None, None)
         for _ in range(tries):
             s = players[:]
             random.shuffle(s)
@@ -1687,8 +1753,16 @@ def build_rotation(players, fixed_same=None, fixed_diff=None, seven_v_seven=Fals
                 diff = abs(avg_a - avg_b)
             else:
                 diff = abs(sum(get_score(p) for p in a) - sum(get_score(p) for p in b))
-            if diff < best_diff:
-                best_diff, best_a, best_b = diff, a[:], b[:]
+            # 같은 포지션 고정자가 한 팀에 자리 수보다 많으면 후순위 (다른 후보가 있을 때만 걸러냄)
+            pin_ok = (len(effective_pins(a, ideal)) == sum(1 for p in a if PINNED_POSITIONS.get(p) in ideal)
+                      and len(effective_pins(b, ideal)) == sum(1 for p in b if PINNED_POSITIONS.get(p) in ideal))
+            if pin_ok:
+                if diff < best_diff:
+                    best_diff, best_a, best_b = diff, a[:], b[:]
+            elif diff < pin_fallback[0]:
+                pin_fallback = (diff, a[:], b[:])
+        if best_a is None and pin_fallback[1] is not None:
+            best_a, best_b = pin_fallback[1], pin_fallback[2]
         if best_a is None:
             raise ValueError(
                 "같은팀/다른팀 고정 조건을 모두 만족하는 팀 구성을 찾지 못했어요.\n"
